@@ -19,6 +19,10 @@ use yii\redis\Connection;
  *    hours; the IP is hashed and never stored elsewhere. Over the limit: a small 429 page.
  *    Set GATE_RATE_LIMIT=observe in the environment to only count instead of blocking.
  *
+ * 0. Requests for any host other than GATE_HOSTS (default gamentator.com, www.gamentator.com)
+ *    get a 301 to the canonical host: the wildcard DNS record would otherwise serve the whole
+ *    site on every made-up subdomain bots try.
+ *
  * Fails open: no Redis, a bad config or any error lets the request through untouched.
  * Daily counters per reason live in Redis under gamentator:gate:stats:<host>:<Y-m-d>.
  */
@@ -44,6 +48,15 @@ final class RequestGate
             if (PHP_SAPI === 'cli' || getenv('GATE_ENABLED') === '0') {
                 return;
             }
+            // Only the real site answers. The wildcard DNS record sends any made-up subdomain
+            // (stage., m., click., ...) here; bots probe them and each one would boot the full
+            // app and show Google a duplicate of the whole site. One cheap 301 instead.
+            $host = strtolower((string) preg_replace('/:\d+$/', '', (string) ($_SERVER['HTTP_HOST'] ?? '')));
+            $hosts = array_filter(array_map('trim', explode(',', (string) (getenv('GATE_HOSTS') ?: 'gamentator.com,www.gamentator.com'))));
+            if ($host !== '' && !in_array($host, $hosts, true) && !str_ends_with($host, '.localhost') && $host !== 'localhost' && filter_var($host, FILTER_VALIDATE_IP) === false) {
+                self::redirectToCanonical(reset($hosts) ?: 'gamentator.com');
+            }
+
             $path = (string) parse_url((string) ($_SERVER['REQUEST_URI'] ?? '/'), PHP_URL_PATH);
             if (preg_match(self::ALWAYS_ALLOWED, $path) === 1) {
                 return;
@@ -56,7 +69,7 @@ final class RequestGate
             }
 
             $redis = self::redis();
-            $host = strtolower((string) ($_SERVER['HTTP_HOST'] ?? 'site'));
+            $host = $host !== '' ? $host : 'site';
 
             if ($verdict === 'bad') {
                 self::count($redis, $host, 'bot');
@@ -191,6 +204,18 @@ final class RequestGate
             . '<h1>Whoa, speedrunner.</h1>'
             . '<p>You opened a lot of pages in a very short time, so we paused things for a minute. Take a breather, then reload.</p>'
             . '<a class="btn" href="' . $retry . '">Try again</a><small>Error 429 · Too many requests</small></div></body></html>';
+    }
+
+    private static function redirectToCanonical(string $canonicalHost): never
+    {
+        $uri = (string) ($_SERVER['REQUEST_URI'] ?? '/');
+        if ($uri === '' || $uri[0] !== '/') {
+            $uri = '/';
+        }
+        http_response_code(301);
+        header('Location: https://' . $canonicalHost . $uri);
+        header('Cache-Control: public, max-age=86400');
+        exit;
     }
 
     private static function deny(int $status, string $type, string $body): never
